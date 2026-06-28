@@ -1,0 +1,14 @@
+MariaDB wrapper chart installed.
+
+Credentials secret: {{ include "mariadb-gpt.secretName" . }}
+MariaDB service: {{ include "mariadb-gpt.mariadbFullname" . }}:{{ dig "service" "port" 3306 .Values.mariadb }}
+
+{{- if not .Values.externalSecrets.enabled }}
+ExternalSecrets disabled. Create the credentials secret yourself or set mariadb.settings.existingSecret/userDatabase.existingSecret.
+{{- end }}
+
+{{- if .Values.backups.enabled }}
+Backups enabled. CronJob: {{ include "mariadb-gpt.fullname" . }}-backup
+{{- else }}
+Backups disabled.
+{{- end }}

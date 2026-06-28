@@ -1,0 +1,147 @@
+# MariaDB upstream dependency values.
+# See: https://github.com/groundhog2k/helm-charts/tree/master/charts/mariadb
+mariadb:
+  enabled: true
+  fullnameOverride: ""
+  serviceAccount:
+    create: true
+    annotations: {}
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+  settings:
+    existingSecret: ""
+    rootPassword:
+      secretKey: mariadb-root-password
+    allowEmptyRootPassword: false
+    arguments:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+  userDatabase:
+    {}
+  storage:
+    requestedSize: 20Gi
+    className: ""
+    persistentVolumeClaimRetentionPolicy:
+      whenDeleted: Retain
+      whenScaled: Retain
+
+nameOverride: ""
+fullnameOverride: ""
+commonLabels: {}
+commonAnnotations: {}
+
+externalSecrets:
+  enabled: false
+  refreshInterval: 1h
+  secretStoreRef:
+    name: ""
+    kind: ClusterSecretStore
+  target:
+    name: ""
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    rootPassword:
+      secretKey: mariadb-root-password
+      remoteRef:
+        key: ""
+        property: ""
+    database:
+      secretKey: mariadb-database
+      remoteRef:
+        key: ""
+        property: ""
+    user:
+      secretKey: mariadb-user
+      remoteRef:
+        key: ""
+        property: ""
+    password:
+      secretKey: mariadb-password
+      remoteRef:
+        key: ""
+        property: ""
+  extraData: []
+  annotations: {}
+  labels: {}
+
+backups:
+  enabled: false
+  schedule: "0 2 * * *"
+  suspend: false
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 900
+  activeDeadlineSeconds: 7200
+  ttlSecondsAfterFinished: 86400
+  restartPolicy: Never
+  image:
+    registry: mcr.microsoft.com
+    repository: azure-cli
+    tag: 2.61.0
+    pullPolicy: IfNotPresent
+  dumpImage:
+    registry: docker.io
+    repository: mariadb
+    tag: 12.3.2
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+    automountServiceAccountToken: true
+  azure:
+    storageAccount: ""
+    container: ""
+    resourceGroup: ""
+    subscriptionId: ""
+    blobPrefix: "mariadb"
+    authMode: login
+  database:
+    host: ""
+    port: 3306
+    nameSecretKey: mariadb-database
+    userSecretKey: mariadb-user
+    passwordSecretKey: mariadb-password
+  secretName: ""
+  dump:
+    singleTransaction: true
+    routines: true
+    events: true
+    triggers: true
+    extraArgs: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    capabilities:
+      drop:
+        - ALL
+  podSecurityContext:
+    fsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []

@@ -1,0 +1,38 @@
+{{ .Chart.Name }} {{ .Chart.Version }} (MariaDB {{ .Chart.AppVersion }}) installed as "{{ .Release.Name }}".
+
+MariaDB service:
+  {{ include "mariadb.mariadbFullname" . }}.{{ .Release.Namespace }}.svc:{{ dig "service" "port" 3306 .Values.mariadb }}
+
+Connect:
+  kubectl run -n {{ .Release.Namespace }} mariadb-client --rm -it --restart=Never \
+    --image docker.io/mariadb:{{ .Chart.AppVersion }} -- \
+    mariadb -h {{ include "mariadb.mariadbFullname" . }} -u root -p
+
+{{- if .Values.externalSecrets.enabled }}
+
+[External Secrets]
+  Store: {{ .Values.externalSecrets.secretStoreRef.kind }}/{{ .Values.externalSecrets.secretStoreRef.name }}
+  {{- if .Values.externalSecrets.rootCredential.enabled }}
+  Root Secret: {{ include "mariadb.rootSecretName" . }} ({{ .Values.externalSecrets.rootCredential.rootPasswordKey }})
+  {{- end }}
+  {{- if .Values.externalSecrets.userCredential.enabled }}
+  User Secret: {{ include "mariadb.userSecretName" . }}
+  {{- end }}
+{{- else }}
+
+[External Secrets] disabled.
+{{- end }}
+
+{{- if .Values.backup.enabled }}
+
+[Backups]
+  CronJob: {{ include "mariadb.fullname" . }}-backup
+  Schedule: {{ .Values.backup.schedule }}{{ with .Values.backup.timeZone }} ({{ . }}){{ end }}
+  Destination: https://{{ .Values.backup.azure.storageAccount }}.blob.core.windows.net/{{ .Values.backup.azure.container }}/{{ .Values.backup.azure.blobPrefix }}
+
+Trigger backup now:
+  kubectl create job -n {{ .Release.Namespace }} --from=cronjob/{{ include "mariadb.fullname" . }}-backup manual-backup-$(date +%s)
+{{- else }}
+
+[Backups] disabled. Set backup.enabled=true.
+{{- end }}

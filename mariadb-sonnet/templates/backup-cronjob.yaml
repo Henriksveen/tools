@@ -1,0 +1,218 @@
+{{- if .Values.backup.enabled }}
+# -----------------------------------------------------------------
+# CronJob: MariaDB backup to Azure Blob Storage
+#
+# Strategy
+#   1. mysqldump → gzip → /tmp/<timestamp>.sql.gz
+#   2. azcopy copy to Azure Blob Storage using Workload Identity
+#      (AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_FEDERATED_TOKEN_FILE
+#       are injected automatically when workloadIdentity.enabled=true)
+#   3. Optional: delete blobs older than retentionDays via azcopy list + remove
+# -----------------------------------------------------------------
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "mariadb-sonnet.fullname" . }}-backup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mariadb-sonnet.backupLabels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.backup.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.backup.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            {{- include "mariadb-sonnet.backupLabels" . | nindent 12 }}
+            {{- with .Values.backup.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            {{- with .Values.backup.podAnnotations }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: {{ include "mariadb-sonnet.backupServiceAccountName" . }}
+
+          {{- with .Values.backup.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+
+          {{- with .Values.backup.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+
+          {{- with .Values.backup.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+
+          {{- with .Values.backup.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+
+          volumes:
+            - name: tmp
+              emptyDir: {}
+            {{- with .Values.backup.extraVolumes }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+
+          initContainers:
+            # ----------------------------------------------------------
+            # Init: install azcopy into a shared emptyDir so the main
+            # container image only needs the azure-cli (which ships
+            # azcopy from 2.x onwards) OR this can be skipped by using
+            # a custom image that already includes azcopy.
+            # ----------------------------------------------------------
+
+          containers:
+            - name: backup
+              image: {{ .Values.backup.image.registry }}/{{ .Values.backup.image.repository }}:{{ .Values.backup.image.tag }}
+              imagePullPolicy: {{ .Values.backup.image.pullPolicy }}
+
+              {{- with .Values.backup.securityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+
+              {{- with .Values.backup.resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+                {{- with .Values.backup.extraVolumeMounts }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+
+              env:
+                # ---- MariaDB connection ----
+                - name: MARIADB_HOST
+                  value: {{ include "mariadb-sonnet.backupMariadbHost" . | quote }}
+                - name: MARIADB_PORT
+                  value: {{ .Values.backup.mariadbPort | quote }}
+
+                # Credentials from secret
+                {{- if .Values.backup.credentialsSecret }}
+                - name: MARIADB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.backup.credentialsSecret }}
+                      key: MARIADB_USER
+                - name: MARIADB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.backup.credentialsSecret }}
+                      key: MARIADB_PASSWORD
+                {{- end }}
+
+                # ---- Azure storage ----
+                - name: AZURE_STORAGE_ACCOUNT
+                  value: {{ .Values.backup.azure.storageAccountName | quote }}
+                - name: AZURE_CONTAINER
+                  value: {{ .Values.backup.azure.containerName | quote }}
+                - name: BLOB_PATH_PREFIX
+                  value: {{ include "mariadb-sonnet.blobPathPrefix" . | quote }}
+                - name: RETENTION_DAYS
+                  value: {{ .Values.backup.retentionDays | quote }}
+
+                # ---- Workload Identity ----
+                {{- if .Values.backup.workloadIdentity.enabled }}
+                - name: AZURE_CLIENT_ID
+                  value: {{ .Values.backup.workloadIdentity.clientId | quote }}
+                - name: AZURE_TENANT_ID
+                  value: {{ .Values.backup.workloadIdentity.tenantId | quote }}
+                # AZURE_FEDERATED_TOKEN_FILE is projected automatically by the
+                # Azure Workload Identity mutating admission webhook.
+                {{- end }}
+
+                # ---- Dump config ----
+                - name: DUMP_EXTRA_ARGS
+                  value: {{ .Values.backup.dumpExtraArgs | quote }}
+                - name: DATABASES
+                  value: {{ .Values.backup.databases | join " " | quote }}
+
+                {{- with .Values.backup.extraEnv }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+
+              command:
+                - /bin/bash
+                - -euo
+                - pipefail
+                - -c
+                - |
+                  set -euo pipefail
+
+                  TIMESTAMP=$(date -u +"%Y%m%dT%H%M%SZ")
+                  DUMP_FILE="/tmp/mariadb-backup-${TIMESTAMP}.sql.gz"
+
+                  echo "[backup] Starting MariaDB dump at ${TIMESTAMP}"
+
+                  # Build database list for mysqldump
+                  if [ -z "${DATABASES}" ]; then
+                    DB_ARGS="--all-databases"
+                  else
+                    DB_ARGS="--databases ${DATABASES}"
+                  fi
+
+                  # Dump and compress
+                  mysqldump \
+                    --host="${MARIADB_HOST}" \
+                    --port="${MARIADB_PORT}" \
+                    --user="${MARIADB_USER}" \
+                    --password="${MARIADB_PASSWORD}" \
+                    ${DUMP_EXTRA_ARGS} \
+                    ${DB_ARGS} \
+                    | gzip > "${DUMP_FILE}"
+
+                  DUMP_SIZE=$(du -sh "${DUMP_FILE}" | cut -f1)
+                  echo "[backup] Dump complete: ${DUMP_FILE} (${DUMP_SIZE})"
+
+                  # Azure Blob destination URL
+                  BLOB_URL="https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_CONTAINER}/${BLOB_PATH_PREFIX}${TIMESTAMP}.sql.gz"
+
+                  echo "[backup] Uploading to ${BLOB_URL}"
+
+                  # Authenticate via Workload Identity (federated token)
+                  azcopy copy "${DUMP_FILE}" "${BLOB_URL}" \
+                    --from-to=LocalBlob \
+                    --recursive=false
+
+                  echo "[backup] Upload complete."
+
+                  # Retention: prune blobs older than RETENTION_DAYS
+                  if [ "${RETENTION_DAYS}" -gt 0 ]; then
+                    echo "[backup] Applying retention policy: ${RETENTION_DAYS} days"
+                    CUTOFF=$(date -u -d "${RETENTION_DAYS} days ago" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
+                              || date -u -v-${RETENTION_DAYS}d +"%Y-%m-%dT%H:%M:%SZ")
+
+                    BASE_URL="https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_CONTAINER}/${BLOB_PATH_PREFIX}"
+
+                    # List all blobs, filter by last-modified < cutoff, delete each
+                    azcopy list "${BASE_URL}" --output-type json \
+                      | jq -r \
+                          --arg cutoff "${CUTOFF}" \
+                          '.MessageContent | fromjson | .[] | select(.LastModifiedTime < $cutoff) | .Name' \
+                      | while IFS= read -r blob; do
+                          echo "[backup] Deleting old blob: ${blob}"
+                          azcopy remove \
+                            "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_CONTAINER}/${blob}"
+                        done
+
+                    echo "[backup] Retention cleanup complete."
+                  fi
+
+                  echo "[backup] Done."
+{{- end }}

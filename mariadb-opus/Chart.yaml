@@ -1,0 +1,30 @@
+apiVersion: v2
+name: mariadb-opus
+description: |
+  Production-ready MariaDB chart wrapping groundhog2k/mariadb with automated
+  backups to Azure Blob Storage (Workload Identity) and External Secrets
+  Operator integration for credential management.
+type: application
+# Chart version. Bump on every change to this wrapper.
+version: 0.1.0
+# Tracks the MariaDB application version provided by the upstream dependency.
+appVersion: "12.3.2"
+home: https://github.com/groundhog2k/helm-charts
+sources:
+  - https://github.com/groundhog2k/helm-charts
+  - https://github.com/external-secrets/external-secrets
+keywords:
+  - mariadb
+  - mysql
+  - database
+  - backup
+  - external-secrets
+  - azure
+maintainers:
+  - name: platform-team
+dependencies:
+  - name: mariadb
+    version: "4.5.0"
+    repository: https://groundhog2k.github.io/helm-charts/
+    # Subchart's own name is "mariadb", so its values live under the `mariadb:`
+    # key in values.yaml automatically — no alias needed.

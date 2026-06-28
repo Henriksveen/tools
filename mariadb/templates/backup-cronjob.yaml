@@ -1,0 +1,124 @@
+{{- if .Values.backup.enabled }}
+{{- include "mariadb.validate" . }}
+{{- $b := .Values.backup }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "mariadb.fullname" . }}-backup
+  labels:
+    {{- include "mariadb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  schedule: {{ $b.schedule | quote }}
+  {{- with $b.timeZone }}
+  timeZone: {{ . | quote }}
+  {{- end }}
+  concurrencyPolicy: {{ $b.concurrencyPolicy }}
+  startingDeadlineSeconds: {{ $b.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ $b.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $b.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "mariadb.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: backup
+    spec:
+      backoffLimit: {{ $b.backoffLimit }}
+      activeDeadlineSeconds: {{ $b.activeDeadlineSeconds }}
+      {{- with $b.ttlSecondsAfterFinished }}
+      ttlSecondsAfterFinished: {{ . }}
+      {{- end }}
+      template:
+        metadata:
+          labels:
+            {{- include "mariadb.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+            {{- if eq $b.azure.authMethod "workloadIdentity" }}
+            azure.workload.identity/use: "true"
+            {{- end }}
+            {{- with $b.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $b.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          restartPolicy: {{ $b.restartPolicy }}
+          serviceAccountName: {{ include "mariadb.backupServiceAccountName" . }}
+          {{- with $b.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $b.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $b.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $b.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $b.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: backup
+              image: "{{ $b.image.repository }}:{{ $b.image.tag }}"
+              imagePullPolicy: {{ $b.image.pullPolicy }}
+              command: ["/bin/bash", "/scripts/backup.sh"]
+              {{- with $b.securityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              env:
+                - name: HOME
+                  value: /home/azureuser
+                - name: MARIADB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "mariadb.backupCredentialSecretName" . }}
+                      key: {{ $b.connection.passwordKey }}
+                {{- if eq $b.azure.authMethod "secret" }}
+                - name: AZURE_STORAGE_CONNECTION_STRING
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ if $b.azure.connectionStringSecret }}{{ $b.azure.connectionStringSecret }}{{ else }}{{ include "mariadb.backupSecretName" . }}{{ end }}
+                      key: {{ $b.azure.connectionStringKey }}
+                {{- end }}
+                {{- if eq $b.azure.authMethod "workloadIdentity" }}
+                - name: AZURE_CLIENT_ID
+                  value: {{ $b.azure.workloadIdentity.clientId | quote }}
+                - name: AZURE_TENANT_ID
+                  value: {{ $b.azure.workloadIdentity.tenantId | quote }}
+                {{- end }}
+              volumeMounts:
+                - name: backup-script
+                  mountPath: /scripts
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+                - name: azure-home
+                  mountPath: /home/azureuser
+              {{- with $b.resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: backup-script
+              configMap:
+                name: {{ include "mariadb.fullname" . }}-backup-script
+                defaultMode: 0555
+            - name: tmp
+              emptyDir: {}
+            - name: azure-home
+              emptyDir: {}
+{{- end }}

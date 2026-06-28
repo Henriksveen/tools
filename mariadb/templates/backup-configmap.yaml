@@ -1,0 +1,97 @@
+{{- if .Values.backup.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mariadb.fullname" . }}-backup-script
+  labels:
+    {{- include "mariadb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  backup.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    TS="$(date -u +%Y%m%dT%H%M%SZ)"
+    PREFIX="{{ .Values.backup.azure.blobPrefix }}"
+    HOST="{{ include "mariadb.backupHost" . }}"
+    PORT="{{ .Values.backup.connection.port }}"
+    DB_USER="{{ .Values.backup.connection.user }}"
+    CONTAINER="{{ required "backup.azure.container is required" .Values.backup.azure.container }}"
+    ACCOUNT="{{ required "backup.azure.storageAccount is required" .Values.backup.azure.storageAccount }}"
+    RETENTION_DAYS="{{ .Values.backup.retentionDays }}"
+
+    {{- if .Values.backup.compression }}
+    EXT="sql.gz"
+    {{- else }}
+    EXT="sql"
+    {{- end }}
+    BLOB_NAME="${PREFIX:+${PREFIX}/}{{ include "mariadb.mariadbFullname" . }}-${TS}.${EXT}"
+    WORKDIR="$(mktemp -d)"
+    DUMP_FILE="${WORKDIR}/dump.${EXT}"
+    trap 'rm -rf "${WORKDIR}"' EXIT
+
+    CNF="${WORKDIR}/client.cnf"
+    umask 077
+    cat >"${CNF}" <<EOF
+    [client]
+    host=${HOST}
+    port=${PORT}
+    user=${DB_USER}
+    password=${MARIADB_PASSWORD}
+    EOF
+
+    set -o pipefail
+    {{- if .Values.backup.compression }}
+    mariadb-dump --defaults-extra-file="${CNF}" {{ .Values.backup.dumpOptions }} {{ .Values.backup.databases }} | gzip -c > "${DUMP_FILE}"
+    {{- else }}
+    mariadb-dump --defaults-extra-file="${CNF}" {{ .Values.backup.dumpOptions }} {{ .Values.backup.databases }} > "${DUMP_FILE}"
+    {{- end }}
+    rm -f "${CNF}"
+
+    SIZE="$(stat -c %s "${DUMP_FILE}")"
+    if [ "${SIZE}" -lt 1 ]; then
+      echo "[backup] ERROR: empty dump" >&2
+      exit 1
+    fi
+
+    {{- if eq .Values.backup.azure.authMethod "workloadIdentity" }}
+    az login --service-principal \
+      --username "${AZURE_CLIENT_ID}" \
+      --tenant "${AZURE_TENANT_ID}" \
+      --federated-token "$(cat "${AZURE_FEDERATED_TOKEN_FILE}")" \
+      --allow-no-subscriptions >/dev/null
+    AUTH_ARGS=(--account-name "${ACCOUNT}" --auth-mode login)
+    {{- else }}
+    AUTH_ARGS=(--connection-string "${AZURE_STORAGE_CONNECTION_STRING}")
+    {{- end }}
+
+    az storage blob upload \
+      "${AUTH_ARGS[@]}" \
+      --container-name "${CONTAINER}" \
+      --name "${BLOB_NAME}" \
+      --file "${DUMP_FILE}" \
+      --overwrite false \
+      --no-progress
+
+    {{- if gt (int .Values.backup.retentionDays) 0 }}
+    CUTOFF="$(date -u -d "-${RETENTION_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
+    OLD_BLOBS="$(az storage blob list \
+      "${AUTH_ARGS[@]}" \
+      --container-name "${CONTAINER}" \
+      {{- if .Values.backup.azure.blobPrefix }}
+      --prefix "${PREFIX}/" \
+      {{- end }}
+      --query "[?properties.creationTime < '${CUTOFF}'].name" \
+      --output tsv)"
+    if [ -n "${OLD_BLOBS}" ]; then
+      while IFS= read -r b; do
+        [ -z "${b}" ] && continue
+        az storage blob delete "${AUTH_ARGS[@]}" --container-name "${CONTAINER}" --name "${b}"
+      done <<< "${OLD_BLOBS}"
+    fi
+    {{- end }}
+{{- end }}

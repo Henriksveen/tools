@@ -1,0 +1,83 @@
+MariaDB ({{ .Chart.AppVersion }}) deployed via groundhog2k/mariadb.
+
+Release : {{ .Release.Name }}
+Namespace: {{ .Release.Namespace }}
+
+=== Connect ===
+
+  kubectl port-forward -n {{ .Release.Namespace }} \
+    svc/{{ .Release.Name }}-mariadb 3306:3306
+
+  mysql -h 127.0.0.1 -P 3306 -u root -p
+
+In-cluster host:
+  {{ .Release.Name }}-mariadb.{{ .Release.Namespace }}.svc.cluster.local:3306
+
+=== Credentials ===
+
+{{- if .Values.externalSecrets.enabled }}
+Root password managed by External Secrets Operator.
+  Secret : {{ .Values.externalSecrets.rootPassword.secretName }}
+  Key    : {{ .Values.externalSecrets.rootPassword.secretKey }}
+
+  kubectl get secret -n {{ .Release.Namespace }} \
+    {{ .Values.externalSecrets.rootPassword.secretName }} \
+    -o jsonpath='{.data.{{ .Values.externalSecrets.rootPassword.secretKey }}}' | base64 -d
+
+User database secret:
+  Secret : {{ .Values.externalSecrets.userDatabase.secretName }}
+{{- else }}
+  kubectl get secret -n {{ .Release.Namespace }} \
+    {{ .Values.mariadb.settings.existingSecret | default (printf "%s-mariadb" .Release.Name) }} \
+    -o jsonpath='{.data.{{ .Values.mariadb.settings.rootPassword.secretKey }}}' | base64 -d
+{{- end }}
+
+=== Backups ===
+
+{{- if .Values.backup.enabled }}
+CronJob  : {{ include "mariadb-sonnet.fullname" . }}-backup
+Schedule : {{ .Values.backup.schedule }}
+Target   : https://{{ .Values.backup.azure.storageAccountName }}.blob.core.windows.net/{{ .Values.backup.azure.containerName }}/{{ .Values.backup.azure.pathPrefix }}
+
+Trigger a manual backup:
+  kubectl create job -n {{ .Release.Namespace }} \
+    --from=cronjob/{{ include "mariadb-sonnet.fullname" . }}-backup \
+    manual-backup-$(date +%s)
+
+{{- if .Values.backup.workloadIdentity.enabled }}
+Workload Identity client-id: {{ .Values.backup.workloadIdentity.clientId }}
+Ensure the corresponding Azure Federated Identity Credential is configured:
+  Subject : system:serviceaccount:{{ .Release.Namespace }}:{{ include "mariadb-sonnet.backupServiceAccountName" . }}
+{{- end }}
+{{- else }}
+Backups are disabled. Set backup.enabled=true to activate.
+{{- end }}
+
+=== Manual Restore ===
+
+  # 1. Download the dump
+  azcopy copy \
+    "https://<account>.blob.core.windows.net/<container>/<prefix><timestamp>.sql.gz" \
+    /tmp/restore.sql.gz
+
+  # 2. Decompress
+  gunzip /tmp/restore.sql.gz
+
+  # 3. Restore
+  mysql -h <host> -u root -p < /tmp/restore.sql
+
+=== External Secrets ===
+
+{{- if .Values.externalSecrets.enabled }}
+SecretStore : {{ .Values.externalSecrets.secretStoreName }} ({{ .Values.externalSecrets.secretStoreKind }})
+Refresh     : {{ .Values.externalSecrets.refreshInterval }}
+
+ExternalSecrets created:
+  - {{ include "mariadb-sonnet.fullname" . }}-root-password  -> {{ .Values.externalSecrets.rootPassword.secretName }}
+  - {{ include "mariadb-sonnet.fullname" . }}-userdb         -> {{ .Values.externalSecrets.userDatabase.secretName }}
+{{- range .Values.externalSecrets.extra }}
+  - {{ include "mariadb-sonnet.fullname" $ }}-{{ .name }}    -> {{ .name }}
+{{- end }}
+{{- else }}
+External Secrets are disabled. Set externalSecrets.enabled=true to activate.
+{{- end }}

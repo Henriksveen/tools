@@ -1,0 +1,86 @@
+# Example production values for mariadb-opus.
+# Demonstrates External Secrets + Azure Blob backups with Workload Identity.
+#
+#   helm install db ./mariadb-opus -n data -f examples/values-production.yaml
+
+fullnameOverride: orders-db
+
+# ----------------------------------------------------------------------------
+# External Secrets Operator: pull credentials from Azure Key Vault.
+# ----------------------------------------------------------------------------
+externalSecrets:
+  enabled: true
+  apiVersion: external-secrets.io/v1
+  secretStoreRef:
+    name: azure-keyvault           # a ClusterSecretStore you created
+    kind: ClusterSecretStore
+  refreshInterval: 1h
+
+  rootCredential:
+    enabled: true
+    remoteRef:
+      key: orders-db-root-password # Key Vault secret name
+
+  userCredential:
+    enabled: true
+    database:
+      value: orders                # non-sensitive DB name, set literally
+    user:
+      key: orders-db-username
+    password:
+      key: orders-db-password
+
+# ----------------------------------------------------------------------------
+# Backups -> Azure Blob Storage via Workload Identity.
+# ----------------------------------------------------------------------------
+backup:
+  enabled: true
+  schedule: "0 1 * * *"
+  timeZone: "Europe/Oslo"
+  image:
+    repository: ghcr.io/acme/mariadb-azure-backup
+    tag: "12.3"
+  databases: "--all-databases"
+  compression: true
+  retentionDays: 30
+  connection:
+    user: root
+    passwordKey: MARIADB_ROOT_PASSWORD
+  azure:
+    authMethod: workloadIdentity
+    storageAccount: acmebackups
+    container: mariadb
+    blobPrefix: orders-db
+    workloadIdentity:
+      clientId: "00000000-0000-0000-0000-000000000000"
+      tenantId: "11111111-1111-1111-1111-111111111111"
+  serviceAccount:
+    create: true
+
+# ----------------------------------------------------------------------------
+# Upstream MariaDB. existingSecret names are the single source of truth and
+# MUST match what the ExternalSecrets above create.
+# ----------------------------------------------------------------------------
+mariadb:
+  storage:
+    requestedSize: 20Gi
+    className: managed-csi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  settings:
+    existingSecret: orders-db-root
+  userDatabase:
+    existingSecret: orders-db-user
+    # The subchart reads the key names from these objects (defaults shown);
+    # they must be present whenever userDatabase is configured.
+    name:
+      secretKey: MARIADB_DATABASE
+    user:
+      secretKey: MARIADB_USER
+    password:
+      secretKey: MARIADB_PASSWORD

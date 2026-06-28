@@ -1,0 +1,126 @@
+{{- if .Values.backup.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mariadb-opus.fullname" . }}-backup-script
+  labels:
+    {{- include "mariadb-opus.labels" . | nindent 4 }}
+    mariadb-opus/component: backup
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  backup.sh: |
+    #!/usr/bin/env bash
+    # ---------------------------------------------------------------------
+    # mariadb-opus backup job
+    #   1. mariadb-dump the target database(s)
+    #   2. optional gzip
+    #   3. upload to Azure Blob Storage (Workload Identity or connection string)
+    #   4. prune blobs older than retentionDays
+    # All sensitive values arrive via env/files mounted from Secrets; nothing
+    # is echoed. Fails fast (set -euo pipefail) so a bad backup never silently
+    # "succeeds".
+    # ---------------------------------------------------------------------
+    set -euo pipefail
+
+    TS="$(date -u +%Y%m%dT%H%M%SZ)"
+    PREFIX="{{ .Values.backup.azure.blobPrefix }}"
+    HOST="{{ include "mariadb-opus.backupHost" . }}"
+    PORT="{{ .Values.backup.connection.port }}"
+    DB_USER="{{ .Values.backup.connection.user }}"
+    CONTAINER="{{ required "backup.azure.container is required" .Values.backup.azure.container }}"
+    ACCOUNT="{{ required "backup.azure.storageAccount is required" .Values.backup.azure.storageAccount }}"
+    RETENTION_DAYS="{{ .Values.backup.retentionDays }}"
+
+    {{- if .Values.backup.compression }}
+    EXT="sql.gz"
+    {{- else }}
+    EXT="sql"
+    {{- end }}
+    BLOB_NAME="${PREFIX:+${PREFIX}/}{{ include "mariadb-opus.mariadbFullname" . }}-${TS}.${EXT}"
+    WORKDIR="$(mktemp -d)"
+    DUMP_FILE="${WORKDIR}/dump.${EXT}"
+    trap 'rm -rf "${WORKDIR}"' EXIT
+
+    echo "[backup] $(date -u) starting dump host=${HOST} db='{{ .Values.backup.databases }}'"
+
+    # Password is provided via the MARIADB_PASSWORD env (from a Secret). Use a
+    # transient option file so it never appears in the process list / argv.
+    CNF="${WORKDIR}/client.cnf"
+    umask 077
+    cat >"${CNF}" <<EOF
+    [client]
+    host=${HOST}
+    port=${PORT}
+    user=${DB_USER}
+    password=${MARIADB_PASSWORD}
+    EOF
+
+    set -o pipefail
+    {{- if .Values.backup.compression }}
+    mariadb-dump --defaults-extra-file="${CNF}" {{ .Values.backup.dumpOptions }} {{ .Values.backup.databases }} \
+      | gzip -c > "${DUMP_FILE}"
+    {{- else }}
+    mariadb-dump --defaults-extra-file="${CNF}" {{ .Values.backup.dumpOptions }} {{ .Values.backup.databases }} \
+      > "${DUMP_FILE}"
+    {{- end }}
+    rm -f "${CNF}"
+
+    SIZE="$(stat -c %s "${DUMP_FILE}")"
+    if [ "${SIZE}" -lt 1 ]; then
+      echo "[backup] ERROR: dump is empty, aborting upload" >&2
+      exit 1
+    fi
+    echo "[backup] dump complete size=${SIZE} bytes -> ${BLOB_NAME}"
+
+    {{- if eq .Values.backup.azure.authMethod "workloadIdentity" }}
+    # Workload Identity: log in with the federated token injected by the
+    # azure-workload-identity webhook, then use --auth-mode login.
+    az login --service-principal \
+      --username "${AZURE_CLIENT_ID}" \
+      --tenant "${AZURE_TENANT_ID}" \
+      --federated-token "$(cat "${AZURE_FEDERATED_TOKEN_FILE}")" \
+      --allow-no-subscriptions >/dev/null
+    AUTH_ARGS=(--account-name "${ACCOUNT}" --auth-mode login)
+    {{- else }}
+    # Connection-string auth (from an External Secret).
+    AUTH_ARGS=(--connection-string "${AZURE_STORAGE_CONNECTION_STRING}")
+    {{- end }}
+
+    echo "[backup] uploading to container=${CONTAINER}"
+    az storage blob upload \
+      "${AUTH_ARGS[@]}" \
+      --container-name "${CONTAINER}" \
+      --name "${BLOB_NAME}" \
+      --file "${DUMP_FILE}" \
+      --overwrite false \
+      --no-progress
+    echo "[backup] upload OK"
+
+    {{- if gt (int .Values.backup.retentionDays) 0 }}
+    # Prune blobs under our prefix older than RETENTION_DAYS.
+    CUTOFF="$(date -u -d "-${RETENTION_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
+    echo "[backup] pruning blobs older than ${CUTOFF}"
+    OLD_BLOBS="$(az storage blob list \
+      "${AUTH_ARGS[@]}" \
+      --container-name "${CONTAINER}" \
+      {{- if .Values.backup.azure.blobPrefix }}
+      --prefix "${PREFIX}/" \
+      {{- end }}
+      --query "[?properties.creationTime < '${CUTOFF}'].name" \
+      --output tsv)"
+    if [ -n "${OLD_BLOBS}" ]; then
+      while IFS= read -r b; do
+        [ -z "${b}" ] && continue
+        echo "[backup]   deleting ${b}"
+        az storage blob delete "${AUTH_ARGS[@]}" --container-name "${CONTAINER}" --name "${b}"
+      done <<< "${OLD_BLOBS}"
+    else
+      echo "[backup]   nothing to prune"
+    fi
+    {{- end }}
+
+    echo "[backup] $(date -u) done"
+{{- end }}

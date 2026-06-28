@@ -1,0 +1,19 @@
+apiVersion: v2
+name: mariadb-gpt
+description: Production MariaDB wrapper chart with Azure Blob backups and External Secrets Operator support
+type: application
+version: 0.1.0
+appVersion: "12.3.2"
+icon: https://mariadb.com/wp-content/uploads/2019/11/mariadb-logo_black-transparent-600x150.png
+keywords:
+  - database
+  - mariadb
+  - external-secrets
+  - backups
+maintainers:
+  - name: platform-team
+dependencies:
+  - name: mariadb
+    version: 4.5.0
+    repository: https://groundhog2k.github.io/helm-charts
+    condition: mariadb.enabled

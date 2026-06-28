@@ -1,0 +1,23 @@
+apiVersion: v2
+name: mariadb-sonnet
+description: >
+  Production-ready MariaDB wrapper chart with automated Azure Blob Storage backups
+  (CronJob + Workload Identity) and External Secrets Operator integration.
+type: application
+version: "1.0.0"
+appVersion: "11.4"
+icon: https://mariadb.com/wp-content/uploads/2019/11/mariadb-logo_black-transparent-600x150.png
+
+keywords:
+  - database
+  - mariadb
+  - backup
+  - external-secrets
+
+maintainers:
+  - name: platform-team
+
+dependencies:
+  - name: mariadb
+    version: "4.5.0"
+    repository: "https://groundhog2k.github.io/helm-charts/"

@@ -1,0 +1,48 @@
+{{ .Chart.Name }} {{ .Chart.Version }} (MariaDB {{ .Chart.AppVersion }}) installed as "{{ .Release.Name }}".
+
+MariaDB service (in-cluster):
+  {{ include "mariadb-opus.mariadbFullname" . }}.{{ .Release.Namespace }}.svc:{{ dig "service" "port" 3306 .Values.mariadb }}
+
+Connect:
+  kubectl run -n {{ .Release.Namespace }} mariadb-client --rm -it --restart=Never \
+    --image docker.io/mariadb:{{ .Chart.AppVersion }} -- \
+    mariadb -h {{ include "mariadb-opus.mariadbFullname" . }} -u root -p
+
+{{- if .Values.externalSecrets.enabled }}
+
+[External Secrets]
+  Enabled. Secrets are synced by the External Secrets Operator from store:
+    {{ .Values.externalSecrets.secretStoreRef.kind }}/{{ .Values.externalSecrets.secretStoreRef.name }}
+  {{- if .Values.externalSecrets.rootCredential.enabled }}
+  Root password Secret : {{ include "mariadb-opus.rootSecretName" . }} (key {{ .Values.externalSecrets.rootCredential.rootPasswordKey }})
+  {{- end }}
+  {{- if .Values.externalSecrets.userCredential.enabled }}
+  User DB Secret       : {{ include "mariadb-opus.userSecretName" . }}
+  {{- end }}
+  Check sync status:
+    kubectl get externalsecret -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}
+{{- else }}
+
+[External Secrets] disabled. MariaDB credentials come from the subchart's own
+settings (rootPassword / userDatabase) or a manually supplied existingSecret.
+{{- end }}
+
+{{- if .Values.backup.enabled }}
+
+[Backups]
+  Schedule        : {{ .Values.backup.schedule }}{{ with .Values.backup.timeZone }} ({{ . }}){{ end }}
+  Destination     : https://{{ .Values.backup.azure.storageAccount }}.blob.core.windows.net/{{ .Values.backup.azure.container }}/{{ .Values.backup.azure.blobPrefix }}
+  Auth            : {{ .Values.backup.azure.authMethod }}
+  Retention       : {{ if gt (int .Values.backup.retentionDays) 0 }}{{ .Values.backup.retentionDays }} days{{ else }}disabled{{ end }}
+
+  Trigger a manual backup now:
+    kubectl create job -n {{ .Release.Namespace }} --from=cronjob/{{ include "mariadb-opus.fullname" . }}-backup manual-backup-$(date +%s)
+
+  Watch the last backup:
+    kubectl logs -n {{ .Release.Namespace }} -l mariadb-opus/component=backup --tail=100 -f
+
+  RESTORE is a manual procedure — see README.md "Restore" section.
+{{- else }}
+
+[Backups] disabled. Set backup.enabled=true to schedule logical backups.
+{{- end }}

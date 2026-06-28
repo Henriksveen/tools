@@ -1,0 +1,317 @@
+# ============================================================
+# mariadb-sonnet — values.yaml
+# Wrapper chart around groundhog2k/mariadb with:
+#   - External Secrets Operator (ESO) integration
+#   - Azure Blob Storage CronJob backups via Workload Identity
+# ============================================================
+
+# -------------------------------------------------------
+# Global — passed through to sub-chart and backup job
+# -------------------------------------------------------
+global:
+  # Propagated to sub-chart imagePullSecrets if set
+  imagePullSecrets: []
+
+# -------------------------------------------------------
+# External Secrets Operator
+# -------------------------------------------------------
+externalSecrets:
+  # Create ExternalSecret CRDs. Requires ESO installed in cluster.
+  enabled: false
+
+  # Name of the ClusterSecretStore or SecretStore to use
+  secretStoreName: "cluster-secret-store"
+  secretStoreKind: ClusterSecretStore   # ClusterSecretStore | SecretStore
+
+  # How often ESO should refresh the secret from the provider
+  refreshInterval: "1h"
+
+  # --- MariaDB root password ---
+  rootPassword:
+    # Remote key path/name in the secret store (e.g. Azure Key Vault secret name)
+    remoteKey: "mariadb-root-password"
+    # Property within the remote secret (leave empty if the secret value IS the password)
+    remoteProperty: "rootPassword"
+    # Name of the K8s secret ESO will create/own
+    secretName: "mariadb-root-secret"
+    # Key inside the created secret (must match settings.rootPassword.secretKey below)
+    secretKey: "root-password"
+
+  # --- User database credentials ---
+  userDatabase:
+    remoteKey: "mariadb-user-db"
+    # Individual properties mapped from a single remote secret (e.g. a JSON object in AKV)
+    nameProperty: "databaseName"
+    userProperty: "databaseUser"
+    passwordProperty: "databasePassword"
+    # Name of the K8s secret ESO will create/own
+    secretName: "mariadb-userdb-secret"
+    # Keys inside the created secret (must match userDatabase.*secretKey below)
+    nameSecretKey: "db-name"
+    userSecretKey: "db-user"
+    passwordSecretKey: "db-password"
+
+  # --- Additional secrets (arbitrary) ---
+  # Each entry creates one ExternalSecret.
+  # extra:
+  #   - name: "my-extra-secret"       # K8s secret name
+  #     secretStoreName: ""            # override store (optional)
+  #     refreshInterval: "1h"
+  #     data:
+  #       - secretKey: "some-key"
+  #         remoteRef:
+  #           key: "remote-secret-name"
+  #           property: "some-property"
+  extra: []
+
+# -------------------------------------------------------
+# Backup CronJob (Azure Blob Storage + Workload Identity)
+# -------------------------------------------------------
+backup:
+  enabled: false
+
+  # Cron schedule (default: daily at 02:00 UTC)
+  schedule: "0 2 * * *"
+
+  # How many completed job pods to keep
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+
+  # Azure storage target
+  azure:
+    # Storage account name (injected via Workload Identity env or set explicitly)
+    storageAccountName: ""
+    # Blob container name
+    containerName: "mariadb-backups"
+    # Path prefix inside the container (trailing slash optional)
+    pathPrefix: ""
+
+  # Workload Identity — annotate the backup ServiceAccount so Azure grants access
+  workloadIdentity:
+    enabled: true
+    # Azure AD client ID for the managed identity / app registration
+    clientId: ""
+    # Azure tenant ID
+    tenantId: ""
+
+  # Backup job image — must contain mysqldump + azcopy or azure-cli
+  image:
+    registry: "mcr.microsoft.com"
+    repository: "azure-cli"
+    tag: "2.61.0"
+    pullPolicy: IfNotPresent
+
+  # Name of the existing K8s secret containing DB credentials for the backup job.
+  # Must have keys: MARIADB_HOST, MARIADB_PORT, MARIADB_USER, MARIADB_PASSWORD.
+  # When externalSecrets.enabled=true you can point this at the ESO-managed secret.
+  credentialsSecret: ""
+
+  # Override the MariaDB host the backup job connects to.
+  # Defaults to the Service name created by the sub-chart: <release>-mariadb.
+  mariadbHost: ""
+  mariadbPort: 3306
+
+  # Databases to dump. Empty list = dump ALL databases (--all-databases).
+  databases: []
+  #  - my_app_db
+  #  - another_db
+
+  # Extra mysqldump flags
+  dumpExtraArgs: "--single-transaction --quick --routines --triggers --events"
+
+  # Retention: delete blobs older than N days. 0 = disabled.
+  retentionDays: 30
+
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  podAnnotations: {}
+  podLabels: {}
+
+  # Extra environment variables injected into the backup container
+  extraEnv: []
+  # extraEnv:
+  #   - name: AZCOPY_CONCURRENCY_VALUE
+  #     value: "4"
+
+  # Extra volumes / volumeMounts (e.g. TLS certs)
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  # Security context for the backup pod
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false   # azure-cli writes temp files
+    capabilities:
+      drop:
+        - ALL
+
+# -------------------------------------------------------
+# Backup ServiceAccount (separate from MariaDB SA)
+# -------------------------------------------------------
+backupServiceAccount:
+  create: true
+  name: ""           # auto-generated when empty: <release>-mariadb-backup
+  annotations: {}    # Workload Identity annotation added automatically when backup.workloadIdentity.enabled
+
+# -------------------------------------------------------
+# groundhog2k/mariadb sub-chart values
+# All keys under `mariadb:` are passed directly to the upstream chart.
+# See upstream README for full reference.
+# -------------------------------------------------------
+mariadb:
+  ## MariaDB image (upstream default used when tag is empty)
+  image:
+    registry: "docker.io"
+    repository: "mariadb"
+    tag: ""
+    pullPolicy: IfNotPresent
+
+  ## Service account for the MariaDB pod (distinct from backup SA)
+  serviceAccount:
+    create: false
+    annotations: {}
+    name: ""
+
+  ## StatefulSet (default) vs Deployment
+  useDeployment: false
+
+  ## Root credentials
+  ## When externalSecrets.enabled=true, point existingSecret at the ESO-managed secret.
+  settings:
+    existingSecret: ""              # set to externalSecrets.rootPassword.secretName
+    rootPassword:
+      secretKey: "root-password"   # must match externalSecrets.rootPassword.secretKey
+      value: ""                    # used only when existingSecret is empty; set in production!
+    # allowEmptyRootPassword: true allows helm template/CI to render without a real password.
+    # Set to false in production and supply a value or existingSecret.
+    allowEmptyRootPassword: true
+    skipTZInfo: false
+    arguments: []
+
+  ## User database credentials
+  ## When externalSecrets.enabled=true, point existingSecret at the ESO-managed userdb secret.
+  ## Leave this block empty ({}) to skip user database creation.
+  ## Populate all three fields (or provide existingSecret) to create one.
+  # userDatabase:
+  #   existingSecret: ""           # set to externalSecrets.userDatabase.secretName
+  #   name:
+  #     secretKey: "db-name"
+  #     value: ""
+  #   user:
+  #     secretKey: "db-user"
+  #     value: ""
+  #   password:
+  #     secretKey: "db-password"
+  #     value: ""
+  userDatabase: {}
+
+  ## Persistent storage
+  storage:
+    persistentVolumeClaimName: ""
+    volumeName: "db-volume"
+    requestedSize: "8Gi"
+    className: ""
+    accessModes:
+      - ReadWriteOnce
+    keepPvc: false
+    persistentVolumeClaimRetentionPolicy:
+      whenDeleted: Retain
+      whenScaled: Retain
+    annotations: {}
+    labels: {}
+
+  ## Resource requests/limits for the MariaDB container
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+
+  ## Probes
+  startupProbe:
+    enabled: true
+    initialDelaySeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 30
+    successThreshold: 1
+    periodSeconds: 10
+
+  livenessProbe:
+    enabled: true
+    initialDelaySeconds: 120
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+    periodSeconds: 10
+
+  readinessProbe:
+    enabled: true
+    initialDelaySeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+    periodSeconds: 10
+
+  ## Service
+  service:
+    type: ClusterIP
+    port: 3306
+    annotations: {}
+    labels: {}
+
+  ## Pod security
+  podSecurityContext:
+    fsGroup: 999
+    supplementalGroups:
+      - 999
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    privileged: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsGroup: 999
+    runAsUser: 999
+    capabilities:
+      drop:
+        - ALL
+
+  ## Optional custom MariaDB config snippet (mounted as /etc/mysql/conf.d/custom.cnf)
+  customConfig: |
+
+  ## Pod annotations / labels
+  podAnnotations: {}
+  podLabels: {}
+
+  ## Node selector / tolerations / affinity
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  ## Extra environment variable secrets
+  extraEnvSecrets: []
+
+  ## Extra secrets/configs mounted into the MariaDB container
+  extraSecrets: []
+  extraConfigs: []
+  extraStorage: {}
+
+  ## Network policies
+  networkPolicy: {}

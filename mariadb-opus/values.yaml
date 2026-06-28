@@ -1,0 +1,318 @@
+# =============================================================================
+# mariadb-opus — values.yaml
+# =============================================================================
+# This chart wraps groundhog2k/mariadb and adds two capabilities:
+#   1. externalSecrets.*  — sync DB credentials from an external secret store
+#                           (Azure Key Vault, Vault, AWS SM, ...) via the
+#                           External Secrets Operator (ESO).
+#   2. backup.*           — scheduled logical backups (mariadb-dump) pushed to
+#                           Azure Blob Storage using Azure Workload Identity.
+#
+# Everything under `mariadb:` is passed verbatim to the upstream subchart.
+# See `helm show values groundhog2k/mariadb --version 4.5.0` for the full set.
+# =============================================================================
+
+# -- Override the fully-qualified app name. Defaults to the release-derived
+#    name from templates/_helpers.tpl. Keep in sync with mariadb.fullnameOverride
+#    if you set it, so backup/secret resources target the right service.
+fullnameOverride: ""
+nameOverride: ""
+
+# Extra labels/annotations applied to resources owned by THIS chart
+# (ExternalSecrets, backup CronJob, backup ServiceAccount). Upstream resources
+# are labelled via `mariadb.customLabels` / `mariadb.customAnnotations`.
+commonLabels: {}
+commonAnnotations: {}
+
+# =============================================================================
+# External Secrets Operator integration
+# =============================================================================
+externalSecrets:
+  # -- Master switch. When true, the chart renders ExternalSecret resources
+  #    that materialise Kubernetes Secrets consumed by MariaDB and the backup
+  #    job. Requires the External Secrets Operator to be installed in-cluster.
+  enabled: false
+
+  # -- API version of the ExternalSecret CRD. ESO promoted these to v1 in
+  #    v0.14+. Use `external-secrets.io/v1beta1` for older operator versions.
+  apiVersion: external-secrets.io/v1
+
+  # -- Reference to a SecretStore / ClusterSecretStore that knows how to talk
+  #    to your backing provider (Azure Key Vault, Vault, AWS SM, ...).
+  secretStoreRef:
+    name: ""
+    # kind: SecretStore | ClusterSecretStore
+    kind: ClusterSecretStore
+
+  # -- How often ESO re-reads values from the provider.
+  refreshInterval: 1h
+
+  # -- RefreshPolicy: Periodic (default) | OnChange | CreatedOnce.
+  refreshPolicy: Periodic
+
+  # -- Extra annotations/labels for every generated ExternalSecret.
+  annotations: {}
+  labels: {}
+
+  # ---------------------------------------------------------------------------
+  # Root credential. Produces a Secret with a single key (rootPasswordKey)
+  # which is wired into `mariadb.settings.existingSecret`.
+  # ---------------------------------------------------------------------------
+  rootCredential:
+    enabled: true
+    # -- Generated Secret name. LEAVE EMPTY in normal use: the name is taken
+    #    from `mariadb.settings.existingSecret` (the single source of truth that
+    #    the subchart actually consumes). Set this only to force a different
+    #    name AND keep mariadb.settings.existingSecret pointed at it.
+    secretName: ""
+    # -- Key inside the generated Secret. MUST be MARIADB_ROOT_PASSWORD because
+    #    the upstream chart reads exactly that env var from existingSecret.
+    rootPasswordKey: MARIADB_ROOT_PASSWORD
+    # -- Where to find the value in the external provider.
+    remoteRef:
+      # Provider key / secret name (e.g. Key Vault secret name).
+      key: ""
+      # Optional JSON property within that key.
+      property: ""
+      version: ""
+
+  # ---------------------------------------------------------------------------
+  # Application user database credential. Produces a Secret with three keys
+  # (MARIADB_DATABASE / MARIADB_USER / MARIADB_PASSWORD) wired into
+  # `mariadb.userDatabase.existingSecret`.
+  # ---------------------------------------------------------------------------
+  userCredential:
+    enabled: false
+    # -- Generated Secret name. LEAVE EMPTY: taken from
+    #    `mariadb.userDatabase.existingSecret` (single source of truth).
+    secretName: ""
+    # Keys the upstream chart expects when userDatabase.existingSecret is set.
+    databaseKey: MARIADB_DATABASE
+    userKey: MARIADB_USER
+    passwordKey: MARIADB_PASSWORD
+    # -- Remote references for each field. `key` is the provider secret name,
+    #    `property` an optional JSON sub-field, `value` a literal fallback used
+    #    only when `key` is empty (handy for the non-sensitive DB name).
+    database:
+      key: ""
+      property: ""
+      value: ""
+    user:
+      key: ""
+      property: ""
+      value: ""
+    password:
+      key: ""
+      property: ""
+      version: ""
+
+  # ---------------------------------------------------------------------------
+  # Backup storage credential. Only used when backup.azure.authMethod=secret
+  # (i.e. NOT Workload Identity). Produces a Secret with the storage account
+  # connection string / key consumed by the backup CronJob.
+  # ---------------------------------------------------------------------------
+  backupCredential:
+    enabled: false
+    secretName: ""
+    # Key holding the Azure Storage connection string.
+    connectionStringKey: AZURE_STORAGE_CONNECTION_STRING
+    remoteRef:
+      key: ""
+      property: ""
+
+  # ---------------------------------------------------------------------------
+  # Free-form additional ExternalSecrets. Each entry is rendered as-is so you
+  # can sync arbitrary extra secrets (TLS certs, replication users, ...).
+  # ---------------------------------------------------------------------------
+  extra: []
+  #  - name: my-extra-secret
+  #    target: my-extra-secret          # generated Secret name (optional)
+  #    data:
+  #      - secretKey: SOME_KEY
+  #        remoteRef:
+  #          key: provider/secret/name
+  #          property: field
+
+# =============================================================================
+# Backup automation (mariadb-dump -> Azure Blob Storage)
+# =============================================================================
+backup:
+  # -- Master switch for the backup CronJob.
+  enabled: false
+
+  # -- Cron schedule (cluster timezone unless `timeZone` set). Default: 02:00 daily.
+  schedule: "0 2 * * *"
+
+  # -- Optional IANA timezone for the schedule (k8s >=1.27). e.g. "Europe/Oslo".
+  timeZone: ""
+
+  # -- ConcurrencyPolicy: Forbid (default, skip if previous still running) |
+  #    Allow | Replace.
+  concurrencyPolicy: Forbid
+
+  # -- startingDeadlineSeconds for missed schedules.
+  startingDeadlineSeconds: 300
+
+  # -- History limits for the CronJob.
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+
+  # -- Job-level retry / lifetime controls.
+  backoffLimit: 2
+  activeDeadlineSeconds: 3600
+  # Auto-clean finished Jobs after N seconds (requires TTL controller).
+  ttlSecondsAfterFinished: 86400
+  restartPolicy: Never
+
+  # -- Image used to run the backup. It MUST contain BOTH `mariadb-dump`
+  #    (MariaDB client) AND the Azure CLI (`az`) + bash. The upstream
+  #    mcr.microsoft.com/azure-cli image does NOT ship the MariaDB client, so
+  #    you almost always need a small custom image, e.g.:
+  #
+  #      FROM mcr.microsoft.com/azure-cli:2.62.0
+  #      RUN apk add --no-cache mariadb-client bash coreutils
+  #
+  #    Push that to your registry and set repository/tag accordingly. The
+  #    default below is a placeholder that will fail until overridden.
+  image:
+    repository: ghcr.io/your-org/mariadb-azure-backup
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+
+  # -- Which databases to dump. "--all-databases" by default; otherwise provide
+  #    an explicit space-separated list (e.g. "appdb otherdb").
+  databases: "--all-databases"
+
+  # -- Extra flags appended to mariadb-dump.
+  dumpOptions: "--single-transaction --routines --triggers --events"
+
+  # -- gzip the dump before upload.
+  compression: true
+
+  # -- Connection details. host defaults to the upstream service name; the
+  #    credentials are read from the secret produced by externalSecrets, or a
+  #    secret you provide via existingCredentialSecret.
+  connection:
+    host: ""        # defaults to "<fullname>"
+    port: 3306
+    # User used for the dump. Use root for --all-databases.
+    user: root
+    # Secret + key holding the password for `user`.
+    existingCredentialSecret: ""   # defaults to the root ExternalSecret target
+    passwordKey: MARIADB_ROOT_PASSWORD
+
+  # ---- Azure Blob Storage target -------------------------------------------
+  azure:
+    # -- Auth method:
+    #    workloadIdentity (recommended) — pod federates to a Managed Identity.
+    #    secret                          — use a storage connection string from
+    #                                      externalSecrets.backupCredential.
+    authMethod: workloadIdentity
+
+    # Storage account + container (required).
+    storageAccount: ""
+    container: ""
+    # Optional prefix/path inside the container.
+    blobPrefix: "mariadb"
+
+    # Workload Identity settings (authMethod=workloadIdentity).
+    workloadIdentity:
+      # AAD client ID of the user-assigned managed identity.
+      clientId: ""
+      # AAD tenant ID.
+      tenantId: ""
+
+    # Secret-auth settings (authMethod=secret). The connection string is taken
+    # from the secret named below (defaults to backupCredential target).
+    connectionStringSecret: ""
+    connectionStringKey: AZURE_STORAGE_CONNECTION_STRING
+
+  # -- Retention: delete blobs older than this many days (0 disables pruning).
+  retentionDays: 30
+
+  # -- ServiceAccount for the backup pod. When create=true and Workload
+  #    Identity is used, the azure.workloadidentity/client-id annotation and
+  #    azure.workload.identity/use=true label are added automatically.
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+
+  # Pod scheduling / security for the backup job.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  podLabels: {}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 1000
+    capabilities:
+      drop: ["ALL"]
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+# =============================================================================
+# Upstream groundhog2k/mariadb values (passed through verbatim)
+# =============================================================================
+# Only a curated subset is shown here. Anything valid for the subchart can be
+# placed under this key.
+#
+# CREDENTIAL WIRING (single source of truth):
+#   When externalSecrets.rootCredential.enabled=true you MUST set
+#   `settings.existingSecret` below. That same name is used as the
+#   ExternalSecret target, so the Secret the subchart reads and the Secret ESO
+#   creates are guaranteed to be identical. Same contract for
+#   `userDatabase.existingSecret` + externalSecrets.userCredential.
+mariadb:
+  image:
+    repository: mariadb
+    tag: ""   # defaults to subchart appVersion
+
+  # Persistent storage for the database. A dynamically provisioned PVC.
+  storage:
+    requestedSize: 8Gi
+    className: ""
+    accessModes:
+      - ReadWriteOnce
+
+  # Resource requests/limits for the MariaDB container.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  # Hardened pod defaults are already shipped by the subchart; override here.
+  settings:
+    allowEmptyRootPassword: false
+    # -- Name of the Secret holding MARIADB_ROOT_PASSWORD. REQUIRED when
+    #    externalSecrets.rootCredential.enabled=true; ESO creates a Secret with
+    #    this exact name. Example: "mariadb-root".
+    existingSecret: ""
+
+  # -- Set `existingSecret` here (key REQUIRED when
+  #    externalSecrets.userCredential.enabled=true). ESO creates a Secret with
+  #    this name containing MARIADB_DATABASE / MARIADB_USER / MARIADB_PASSWORD.
+  #    The subchart ALSO needs the name/user/password objects below so it knows
+  #    which keys to read (defaults already match the ESO keys):
+  userDatabase: {}
+  #   existingSecret: "mariadb-user"
+  #   name:     { secretKey: MARIADB_DATABASE }
+  #   user:     { secretKey: MARIADB_USER }
+  #   password: { secretKey: MARIADB_PASSWORD }

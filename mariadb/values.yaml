@@ -1,0 +1,148 @@
+nameOverride: ""
+fullnameOverride: ""
+
+commonLabels: {}
+commonAnnotations: {}
+
+externalSecrets:
+  enabled: false
+  apiVersion: external-secrets.io/v1
+  secretStoreRef:
+    name: ""
+    kind: ClusterSecretStore
+  refreshInterval: 1h
+  refreshPolicy: Periodic
+  annotations: {}
+  labels: {}
+
+  rootCredential:
+    enabled: true
+    secretName: ""
+    rootPasswordKey: MARIADB_ROOT_PASSWORD
+    remoteRef:
+      key: ""
+      property: ""
+      version: ""
+
+  userCredential:
+    enabled: false
+    secretName: ""
+    databaseKey: MARIADB_DATABASE
+    userKey: MARIADB_USER
+    passwordKey: MARIADB_PASSWORD
+    database:
+      key: ""
+      property: ""
+      value: ""
+    user:
+      key: ""
+      property: ""
+      value: ""
+    password:
+      key: ""
+      property: ""
+      version: ""
+
+  backupCredential:
+    enabled: false
+    secretName: ""
+    connectionStringKey: AZURE_STORAGE_CONNECTION_STRING
+    remoteRef:
+      key: ""
+      property: ""
+
+  extra: []
+
+backup:
+  enabled: false
+  schedule: "0 2 * * *"
+  timeZone: ""
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  backoffLimit: 2
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 86400
+  restartPolicy: Never
+  image:
+    repository: ghcr.io/your-org/mariadb-azure-backup
+    tag: latest
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+  databases: "--all-databases"
+  dumpOptions: "--single-transaction --routines --triggers --events"
+  compression: true
+  connection:
+    host: ""
+    port: 3306
+    user: root
+    existingCredentialSecret: ""
+    passwordKey: MARIADB_ROOT_PASSWORD
+  azure:
+    authMethod: workloadIdentity
+    storageAccount: ""
+    container: ""
+    blobPrefix: mariadb
+    workloadIdentity:
+      clientId: ""
+      tenantId: ""
+    connectionStringSecret: ""
+    connectionStringKey: AZURE_STORAGE_CONNECTION_STRING
+  retentionDays: 30
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  podLabels: {}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 1000
+    capabilities:
+      drop: ["ALL"]
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+mariadb:
+  image:
+    repository: mariadb
+    tag: ""
+
+  storage:
+    requestedSize: 8Gi
+    className: ""
+    accessModes:
+      - ReadWriteOnce
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  settings:
+    allowEmptyRootPassword: false
+    existingSecret: ""
+    rootPassword:
+      secretKey: MARIADB_ROOT_PASSWORD
+      value: ""
+
+  userDatabase: {}

@@ -1,0 +1,6 @@
+dependencies:
+- name: mariadb
+  repository: https://groundhog2k.github.io/helm-charts/
+  version: 4.5.0
+digest: sha256:675e795130d4697c5ec6a70ea1d8ebe629d61aca3bce2cdb58fd0ab32cd8e04b
+generated: "2026-06-26T20:54:27.4427229+02:00"

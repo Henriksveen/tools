@@ -1,0 +1,211 @@
+{{- if .Values.backups.enabled }}
+{{- $storageAccount := required "backups.azure.storageAccount is required when backups.enabled=true" .Values.backups.azure.storageAccount -}}
+{{- $container := required "backups.azure.container is required when backups.enabled=true" .Values.backups.azure.container -}}
+{{- $secretName := default (include "mariadb-gpt.secretName" .) .Values.backups.secretName -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "mariadb-gpt.fullname" . }}-backup
+  labels:
+    {{- include "mariadb-gpt.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  schedule: {{ .Values.backups.schedule | quote }}
+  suspend: {{ .Values.backups.suspend }}
+  concurrencyPolicy: {{ .Values.backups.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.backups.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.backups.failedJobsHistoryLimit }}
+  startingDeadlineSeconds: {{ .Values.backups.startingDeadlineSeconds }}
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: {{ .Values.backups.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: {{ .Values.backups.ttlSecondsAfterFinished }}
+      template:
+        metadata:
+          labels:
+            {{- include "mariadb-gpt.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+            {{- with .Values.backups.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.backups.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          serviceAccountName: {{ include "mariadb-gpt.backupServiceAccountName" . }}
+          restartPolicy: {{ .Values.backups.restartPolicy }}
+          securityContext:
+            {{- toYaml .Values.backups.podSecurityContext | nindent 12 }}
+          {{- with .Values.backups.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.backups.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.backups.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.backups.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: dump
+              image: {{ printf "%s/%s:%s" .Values.backups.dumpImage.registry .Values.backups.dumpImage.repository .Values.backups.dumpImage.tag | quote }}
+              imagePullPolicy: {{ .Values.backups.dumpImage.pullPolicy }}
+              securityContext:
+                {{- toYaml .Values.backups.securityContext | nindent 16 }}
+              env:
+                - name: MARIADB_HOST
+                  value: {{ default (include "mariadb-gpt.mariadbFullname" .) .Values.backups.database.host | quote }}
+                - name: MARIADB_PORT
+                  value: {{ .Values.backups.database.port | quote }}
+                - name: MARIADB_DATABASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName | quote }}
+                      key: {{ .Values.backups.database.nameSecretKey | quote }}
+                - name: MARIADB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName | quote }}
+                      key: {{ .Values.backups.database.userSecretKey | quote }}
+                - name: MARIADB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName | quote }}
+                      key: {{ .Values.backups.database.passwordSecretKey | quote }}
+                {{- with .Values.backups.extraEnv }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+              {{- with .Values.backups.extraEnvFrom }}
+              envFrom:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              command:
+                - /bin/bash
+                - -ec
+                - |
+                  set -o pipefail
+                  timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+                  dump_file="/backup/${MARIADB_DATABASE}-${timestamp}.sql.gz"
+                  blob_name="${AZURE_BLOB_PREFIX:-{{ .Values.backups.azure.blobPrefix }}}/${MARIADB_DATABASE}-${timestamp}.sql.gz"
+                  printf '%s' "${dump_file}" > /backup/dump-file
+                  printf '%s' "${blob_name}" > /backup/blob-name
+                  trap 'touch /backup/failed' ERR
+
+                  dump_args=(
+                    --host="${MARIADB_HOST}"
+                    --port="${MARIADB_PORT}"
+                    --user="${MARIADB_USER}"
+                    --password="${MARIADB_PASSWORD}"
+                    {{- if .Values.backups.dump.singleTransaction }}
+                    --single-transaction
+                    {{- end }}
+                    {{- if .Values.backups.dump.routines }}
+                    --routines
+                    {{- end }}
+                    {{- if .Values.backups.dump.events }}
+                    --events
+                    {{- end }}
+                    {{- if .Values.backups.dump.triggers }}
+                    --triggers
+                    {{- end }}
+                    {{- range .Values.backups.dump.extraArgs }}
+                    {{ . | quote }}
+                    {{- end }}
+                    "${MARIADB_DATABASE}"
+                  )
+
+                  mariadb-dump "${dump_args[@]}" | gzip -9 > "${dump_file}"
+                  touch /backup/complete
+              resources:
+                {{- toYaml .Values.backups.resources | nindent 16 }}
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                - name: tmp
+                  mountPath: /tmp
+                {{- with .Values.backups.extraVolumeMounts }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+            - name: upload
+              image: {{ printf "%s/%s:%s" .Values.backups.image.registry .Values.backups.image.repository .Values.backups.image.tag | quote }}
+              imagePullPolicy: {{ .Values.backups.image.pullPolicy }}
+              securityContext:
+                {{- toYaml .Values.backups.securityContext | nindent 16 }}
+              env:
+                - name: AZURE_STORAGE_ACCOUNT
+                  value: {{ $storageAccount | quote }}
+                - name: AZURE_STORAGE_CONTAINER
+                  value: {{ $container | quote }}
+                - name: AZURE_BLOB_PREFIX
+                  value: {{ .Values.backups.azure.blobPrefix | quote }}
+                - name: AZURE_STORAGE_AUTH_MODE
+                  value: {{ .Values.backups.azure.authMode | quote }}
+                - name: AZURE_CONFIG_DIR
+                  value: /tmp/.azure
+                {{- with .Values.backups.azure.resourceGroup }}
+                - name: AZURE_RESOURCE_GROUP
+                  value: {{ . | quote }}
+                {{- end }}
+                {{- with .Values.backups.azure.subscriptionId }}
+                - name: AZURE_SUBSCRIPTION_ID
+                  value: {{ . | quote }}
+                {{- end }}
+                {{- with .Values.backups.extraEnv }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+              {{- with .Values.backups.extraEnvFrom }}
+              envFrom:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              command:
+                - /bin/bash
+                - -ec
+                - |
+                  set -o pipefail
+                  until [ -f /backup/complete ] || [ -f /backup/failed ]; do
+                    sleep 5
+                  done
+                  if [ -f /backup/failed ]; then
+                    echo "dump failed"
+                    exit 1
+                  fi
+                  dump_file="$(cat /backup/dump-file)"
+                  blob_name="$(cat /backup/blob-name)"
+
+                  az storage blob upload \
+                    --account-name "${AZURE_STORAGE_ACCOUNT}" \
+                    --container-name "${AZURE_STORAGE_CONTAINER}" \
+                    --name "${blob_name}" \
+                    --file "${dump_file}" \
+                    --auth-mode "${AZURE_STORAGE_AUTH_MODE}" \
+                    --overwrite false
+                  rm -f "${dump_file}"
+              resources:
+                {{- toYaml .Values.backups.resources | nindent 16 }}
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                - name: tmp
+                  mountPath: /tmp
+                {{- with .Values.backups.extraVolumeMounts }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+          volumes:
+            - name: backup
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            {{- with .Values.backups.extraVolumes }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+{{- end }}
